@@ -43,27 +43,21 @@ RSpec.describe 'Portfolio render is cache-only (no per-row network)' do
 
   # --- 1. Live cache survives a "process restart" ---------------------------
   describe 'load_from_disk' do
-    # Simulate a process boot by writing a known payload to a temp cache file,
-    # pointing CACHE_FILE at it, wiping in-memory state, and re-running
-    # load_from_disk. This tests the post-restart path — the user's actual
-    # complaint — independent of whatever's in the dev cache on disk.
+    # Simulate a process boot: persist an entry to a temp SQLite cache, wipe
+    # in-memory state, and re-run load_from_disk. This tests the post-restart
+    # path — the user's actual complaint — independent of whatever's in the
+    # dev cache on disk.
     it 'populates @cache (not just @persistent_cache) so read_live_cache hits after a restart' do
       Dir.mktmpdir do |dir|
-        path = File.join(dir, 'market_cache.json')
-        payload = {
-          'cache' => {
-            'AAPL' => { '05. price' => '150.0', '10. change percent' => '+0.5%', '06. volume' => '0' }
-          },
-          'timestamps' => { 'AAPL' => Time.now.iso8601 }
-        }
-        File.write(path, JSON.generate(payload))
+        ENV['MARKET_CACHE_DB'] = File.join(dir, 'market_cache.sqlite3')
+        MarketDataService.send(:store_cache, 'AAPL',
+          { '05. price' => '150.0', '10. change percent' => '+0.5%', '06. volume' => '0' })
 
         # Wipe in-memory state.
         MarketDataService.instance_variable_set(:@cache, {})
         MarketDataService.instance_variable_set(:@persistent_cache, {})
         MarketDataService.instance_variable_set(:@cache_timestamps, {})
 
-        stub_const('MarketDataService::CACHE_FILE', path)
         MarketDataService.send(:load_from_disk)
 
         # Both caches populated.
@@ -79,6 +73,7 @@ RSpec.describe 'Portfolio render is cache-only (no per-row network)' do
       end
     ensure
       ENV.delete('MARKET_OPEN')
+      ENV.delete('MARKET_CACHE_DB')
     end
   end
 

@@ -30,6 +30,8 @@ require 'date'
 module ImportSnapshotStore
   DEFAULT_DIR = File.expand_path('../../data/imports', __FILE__)
   MUTEX       = Mutex.new
+  CACHE_MUTEX = Mutex.new
+  @parsed = {} # path => [[mtime, size], deep-frozen parsed hash]
 
   module_function
 
@@ -102,15 +104,37 @@ module ImportSnapshotStore
 
   # --- internals -----------------------------------------------------------
 
+  # Parsed snapshots are memoized per path and invalidated by (mtime, size),
+  # so a render that touches every snapshot many times parses each file once.
+  # Returned hashes are deep-frozen and shared: callers must not mutate them
+  # (use `.dup`/`merge` for a changed copy).
   def read_path(path)
-    return nil unless File.exist?(path)
+    st = File.stat(path)
+    stamp = [st.mtime, st.size]
+    hit = CACHE_MUTEX.synchronize { @parsed[path] }
+    return hit[1] if hit && hit[0] == stamp
+
     raw = File.read(path)
     return nil if raw.strip.empty?
     parsed = JSON.parse(raw)
     parsed['path'] = path
+    deep_freeze(parsed)
+    CACHE_MUTEX.synchronize { @parsed[path] = [stamp, parsed] }
     parsed
-  rescue JSON::ParserError
+  rescue JSON::ParserError, Errno::ENOENT
     nil
+  end
+
+  def clear_memo!
+    CACHE_MUTEX.synchronize { @parsed.clear }
+  end
+
+  def deep_freeze(obj)
+    case obj
+    when Hash  then obj.each { |k, v| k.freeze; deep_freeze(v) }
+    when Array then obj.each { |v| deep_freeze(v) }
+    end
+    obj.freeze
   end
 
   def extract_date(path)

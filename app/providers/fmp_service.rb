@@ -2,6 +2,8 @@ require 'fileutils'
 require_relative 'cache_store'
 require_relative 'http_client'
 
+require_relative '../provider_budget'
+
 module Providers
   # Financial Modeling Prep (FMP) — fundamentals, ratios, DCF, earnings calendar.
   #
@@ -184,6 +186,8 @@ module Providers
       if symbol_arg && paywalled?(symbol_arg)
         return nil
       end
+
+      return nil unless ProviderBudget.allow?(:fmp) # daily cap spent — caller falls through
 
       THROTTLE.wait!
       query = params.merge(apikey: api_key).map { |k, v| "#{k}=#{URI.encode_www_form_component(v)}" }.join('&')

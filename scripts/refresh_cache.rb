@@ -3,7 +3,7 @@
 #
 # Manually refresh all cached market data, respecting API rate limits.
 # This script fetches fresh data from each provider and writes it to the
-# persistent disk cache (hierarchical structure at data/cache/) so the web app 
+# persistent disk cache (SQLite at data/cache/market_cache.sqlite3) so the web app 
 # serves current data immediately.
 #
 # Usage:
@@ -234,12 +234,10 @@ say "Cache refresh complete", level: :ok
 puts "  Finished : #{Time.now.strftime('%Y-%m-%d %H:%M:%S %Z')}"
 puts "  Cache    : #{MarketDataService::CACHE_DIR}"
 
-# Count hierarchical cache files
-cache_files = Dir.glob(File.join(MarketDataService::CACHE_DIR, '**', '*.json'))
-if cache_files.any?
-  total_size_kb = cache_files.sum { |f| File.size(f) } / 1024.0
-  puts "  Files    : #{cache_files.length} cache entries"
-  puts "  Size     : #{total_size_kb.round(1)} KB"
+# Cache database stats
+if (db = MarketDataService.cache_db)
+  puts "  Entries  : #{db.count} (in #{File.basename(db.path)})"
+  puts "  Size     : #{(db.size_bytes / 1024.0).round(1)} KB"
 end
 
 puts "\e[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\e[0m"

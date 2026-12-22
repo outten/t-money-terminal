@@ -31,16 +31,18 @@ See [CREDENTIALS.md](CREDENTIALS.md) for the full walkthrough including FMP free
 
 ```bash
 make install                 # bundle install
-make run                     # auto-reload via rerun → http://localhost:4567 (alias: make dev)
+make run                     # puma under rerun → http://localhost:4567 (alias: make dev); Sidekiq UI at /sidekiq
+make sidekiq                 # Sidekiq worker: 10 threads, hourly refresh Mon–Fri ET + alert checks (needs Redis)
 make serve                   # one-shot run, no auto-reload
-make test                    # RSpec — currently 560 examples
+make test                    # RSpec — currently 636 examples
 make refresh-cache           # warm market-data cache for the universe
 make refresh-providers       # warm FMP / FRED / News / Stooq
 make refresh-all             # both — REGIONS ∪ portfolio ∪ watchlist
 make refresh-symbol SYMBOL=X # one symbol end-to-end
-make scheduler TIER=quotes   # tiered cache refresh; tiers = quotes/fundamentals/analyst/macro/alerts/all
+make scheduler TIER=quotes   # ad-hoc tiered refresh; tiers = quotes/fundamentals/analyst/macro/all (shares app/refresh_tasks.rb with Sidekiq)
 make cache-status            # cache age / staleness report
-make check-alerts            # evaluate active alerts; dispatch via Notifiers
+make import-cache            # load JSON caches into SQLite; SOURCE=<dir> DRY_RUN=1; never loads duplicates
+make check-alerts            # one-off alert evaluation (no Redis); Sidekiq runs the same AlertChecker every 15 min
 ```
 
 `make run` reads [.rerun](.rerun) for watch dirs and ignore globs. **`.rerun` does NOT support `#` comments** — its contents are shell-split verbatim. Keep it option-only.
@@ -55,19 +57,20 @@ make check-alerts            # evaluate active alerts; dispatch via Notifiers
 **Disk cache** at `data/cache/`:
 ```
 data/cache/
-├── quotes/<SYM>.json
-├── historical/<SYM>_<PERIOD>.json
-├── analyst/<SYM>.json
-├── profiles/<SYM>.json
+├── market_cache.sqlite3            # MarketDataService cache (CacheDB) — one row per key: quotes, candle:*, analyst:*, profile:*
+├── market_cache.sqlite3-{wal,shm}  # SQLite WAL sidecars — leave them alone while any process is running
 ├── fmp/                            # provider-specific caches via Providers::CacheStore
 │   └── _paywalled_/<SYM>.txt       # FMP 402 tombstones (24h TTL)
 ├── polygon/<key>.json
 ├── fred/<key>.json
 ├── news/<SYM>_<DAYS>.json
 ├── stooq/<index>.json
-├── correlations/<period>_<sha>.json
-└── market_cache.json               # legacy monolithic cache; loaded into BOTH @cache and @persistent_cache at boot
+└── correlations/<period>_<sha>.json
 ```
+
+**`MarketDataService` persistence** ([app/cache_db.rb](app/cache_db.rb)): `store_cache` UPSERTs a single row; `load_from_disk` reads every row into BOTH `@cache` and `@persistent_cache` at boot. WAL mode + `busy_timeout` make concurrent writes from the web server, scheduler and refresh scripts safe. Before SQLite this was `market_cache.json` (rewritten in full, non-atomically, on every write) plus a per-symbol mirror in `quotes/`, `historical/`, `analyst/`, `profiles/`. On first boot against an empty database those legacy files are imported once and then left in place. `make import-cache [SOURCE=dir] [DRY_RUN=1]` ([app/cache_importer.rb](app/cache_importer.rb)) loads JSON caches on demand — e.g. a restored backup — keeping one row per key: newest copy across files wins, and copies identical to or older than the stored row are skipped, so re-runs write nothing; `make cache-status` lists any still on disk — safe to delete.
+
+`Providers::CacheStore` (fmp/polygon/fred/news/stooq/edgar/correlations) stays file-per-key, written tmp-then-rename.
 
 **Market-aware TTL**:
 - `CACHE_TTL = 3600` (1h) during US market hours (M–F 09:30–16:00 ET)
@@ -84,7 +87,8 @@ Page renders MUST be cache-only.
 
 Network events ONLY happen via:
   - Broker imports (POST /portfolio/import/fidelity → primes quote cache)
-  - Scheduler (make scheduler TIER=...)
+  - Sidekiq jobs (make sidekiq: HourlyRefreshJob fan-out, CheckAlertsJob)
+  - Scheduler script (make scheduler TIER=...)
   - Admin refresh (POST /admin/refresh/{symbol,all})
   - HistoricalPrefetcher (background thread fired by import)
   - First /analysis/:symbol view (lazy populates analyst/historical)
@@ -101,7 +105,7 @@ If you change `valuate_position` or `annotate_portfolio_signals!`, run [spec/por
 | [WatchlistStore](app/watchlist_store.rb) | `data/watchlist.json` | Ordered, deduped symbol list |
 | [AlertsStore](app/alerts_store.rb) | `data/alerts.json` | Threshold alerts; triggered alerts append to `alerts_triggered.log` |
 | [SymbolIndex](app/symbol_index.rb) | `data/symbols_extended.json` | Runtime ticker discovery extensions |
-| [ImportSnapshotStore](app/import_snapshot_store.rb) | `data/imports/<source>/<basename>.json` | Per-source broker import snapshots (audit + drift) |
+| [ImportSnapshotStore](app/import_snapshot_store.rb) | `data/imports/<source>/<basename>.json` | Per-source broker import snapshots (audit + drift). Reads are memoized per file (mtime+size) and returned **deep-frozen** — `dup` before mutating |
 | [ProfileStore](app/profile_store.rb) | `data/profile.json` | User investment profile (current_age, retirement_age, risk_tolerance, federal LTCG / ordinary rates, optional state rate, NIIT) — drives the [TaxHarvester](app/tax_harvester.rb) analysis at `/portfolio/tax-harvest` |
 
 All mutating stores use `MUTEX.synchronize` + write-to-`.tmp`-then-rename for crash safety.
@@ -122,6 +126,22 @@ Each fetch path tries providers in order; first non-empty wins.
 | International indices | Stooq | `Providers::StooqService` |
 
 Polygon was added (PR #2) because FMP free tier paywalls per-symbol — see [Common Gotchas](#common-gotchas).
+
+## Background refresh (Sidekiq)
+
+`make sidekiq` boots [config/sidekiq_boot.rb](config/sidekiq_boot.rb) with [config/sidekiq.yml](config/sidekiq.yml): concurrency 10, queues `fast` (3) / `slow` (1), and two sidekiq-cron entries (both with an explicit `America/New_York` zone, weekdays only):
+
+- `refresh_hourly` `0 * * * 1-5` → `HourlyRefreshJob` reads `CacheDB#index` once and enqueues one job per due (symbol, kind) using [RefreshTasks.due_kinds](app/refresh_tasks.rb): `RefreshQuoteJob` / `RefreshProfileJob` (fast), `RefreshHistoryJob` / `RefreshFundamentalsJob` (slow, shared `:slow_providers` throttle of 3 concurrent), plus one `RefreshGlobalJob` (FRED/Stooq/earnings) — all in [app/jobs/refresh_jobs.rb](app/jobs/refresh_jobs.rb).
+- `check_alerts` `*/15 9-16 * * 1-5` → `CheckAlertsJob` → [AlertChecker](app/alert_checker.rb) (no-op outside 09:30–16:00 ET, see [MarketClock](app/market_clock.rb)).
+
+Rules worth knowing:
+- **Locks:** [RefreshLock](app/jobs/refresh_lock.rb) is a Redis `SET NX EX 7200` per (kind, symbol), taken by the coordinator when it enqueues. A job releases it on success; during Sidekiq retries it is kept, and released by `sidekiq_retries_exhausted`. A dead worker's lock expires after 2 h.
+- **Provider budgets:** [ProviderBudget](app/provider_budget.rb) keeps daily Redis counters (Alpha Vantage 25, FMP 240, Tiingo 950). A spent budget makes that provider return nil so the waterfall falls through. It fails open when Redis is unreachable, and is off in tests unless `PROVIDER_BUDGET=1`.
+- **Two processes, one cache:** Sidekiq writes rows to SQLite; the web process picks them up via `MarketDataService.sync_from_db_if_due!` (a `before` filter, at most every 15 s). `CACHE_LOCK` (a `Monitor`) guards in-memory cache mutation.
+- **Web:** [config.ru](config.ru) mounts the app at `/` and `Sidekiq::Web` (+ Cron tab) at `/sidekiq`. Both are unauthenticated — Puma binds 127.0.0.1 only; keep it that way. `SESSION_SECRET` and `REDIS_URL` live in `.credentials` ([CREDENTIALS.md](CREDENTIALS.md)).
+- **Gem pin:** `connection_pool < 3` — Sidekiq 7.3 crashes on connection_pool 3.x.
+- Specs need no Redis: they inject fakes (`RefreshLock.client=`, `ProviderBudget.client=`) and use `Sidekiq::Testing.fake!`.
+- A cold cache makes everything due, so the first hourly run enqueues thousands of jobs; free-tier provider limits (and the budgets above) pace it over the following hours.
 
 ## RefreshUniverse — single source of truth
 
@@ -145,6 +165,8 @@ In-memory only; clears on process restart. Tests opt in via `ENV['HEALTH_REGISTR
 app/
   main.rb                  # Sinatra routes (TMoneyTerminal class) — ~1,000 LOC
   market_data_service.rb   # Provider waterfall + cache + market-aware TTL — ~1,400 LOC
+  cache_db.rb              # SQLite persistence for MarketDataService (WAL, one row per cache key)
+  cache_importer.rb        # JSON cache → SQLite loader with de-duplication (make import-cache + first-boot migration)
   recommendation_service.rb
   providers/               # FMP, Polygon, FRED, News, Stooq, EDGAR + cache_store + http_client + throttle
   analytics/               # Indicators, risk, Black-Scholes (pure Ruby)
@@ -165,6 +187,11 @@ app/
   import_snapshot_store.rb # Per-source snapshot persistence
   portfolio_diff.rb        # Snapshot-to-snapshot drift math
   refresh_universe.rb      # Single source of truth for symbol set
+  refresh_tasks.rb         # Per-symbol refresh logic + due-checks, shared by Sidekiq jobs and scripts/scheduler.rb
+  market_clock.rb          # Real US-Eastern market hours (no holiday calendar)
+  provider_budget.rb       # Daily Redis call budgets for AV / FMP / Tiingo
+  alert_checker.rb         # Price-alert evaluation (Sidekiq CheckAlertsJob + make check-alerts)
+  jobs.rb, jobs/           # Sidekiq job classes + RefreshLock
   refresh_tracker.rb       # In-memory job tracker for background refreshes
   historical_prefetcher.rb # Async prefetch on import
   health_registry.rb       # Per-provider success/error/latency
@@ -172,7 +199,7 @@ app/
 views/                     # ERB templates
 public/                    # style.css + app.js (chart) + features.js (search/watchlist/alerts/portfolio)
 scripts/                   # refresh_cache, refresh_providers, scheduler, check_alerts, cache_status
-spec/                      # 20 spec files, 560 examples (tax_lot_spec.rb covers TaxLot/WashSale/Benchmark; tax_harvest_spec.rb covers ProfileStore+TaxHarvester+routes; portfolio_history_spec.rb covers PortfolioHistory + Fidelity backfill + history routes including account_breakdown / expense_ratio_audit; retirement_projection_spec.rb covers required-CAGR math + inflation handling; asset_class_mapper_spec.rb covers symbol+description classification + individual_stock?; account_classifier_spec.rb covers tax-kind normalization; expense_ratio_map_spec.rb covers ER coverage)
+spec/                      # 28 spec files, 636 examples (cache_db_spec.rb covers CacheDB + MarketDataService persistence + CacheImporter de-duplication + legacy JSON migration; tax_lot_spec.rb covers TaxLot/WashSale/Benchmark; tax_harvest_spec.rb covers ProfileStore+TaxHarvester+routes; portfolio_history_spec.rb covers PortfolioHistory + Fidelity backfill + history routes including account_breakdown / expense_ratio_audit; retirement_projection_spec.rb covers required-CAGR math + inflation handling; asset_class_mapper_spec.rb covers symbol+description classification + individual_stock?; account_classifier_spec.rb covers tax-kind normalization; expense_ratio_map_spec.rb covers ER coverage)
 data/                      # All app state (git-ignored except hierarchical cache structure markers)
 .github/workflows/ci.yml   # GitHub Actions — RSpec + scripts syntax check on push to main + every PR
 ```
@@ -180,7 +207,7 @@ data/                      # All app state (git-ignored except hierarchical cach
 ## Testing
 
 ```bash
-make test                                  # full suite (560 examples, 0 failures)
+make test                                  # full suite (636 examples, 0 failures)
 bundle exec rspec spec/feature_spec.rb     # one file
 bundle exec rspec spec/feature_spec.rb:42  # one example
 ```
@@ -197,17 +224,19 @@ CI is configured at [.github/workflows/ci.yml](.github/workflows/ci.yml) — run
 
 3. **Cache-only render contract.** `/portfolio` and `/api/portfolio` MUST NOT fire providers. Use `MarketDataService.quote_cached` and `RecommendationService.signal_for(sym, cached_only: true)`. The hard assertions are in [spec/portfolio_perf_spec.rb](spec/portfolio_perf_spec.rb).
 
-4. **Process-restart cache survival.** `load_from_disk` populates BOTH `@cache` and `@persistent_cache` — older code only populated the persistent layer, which made every post-restart render fan out to providers. Don't revert that.
+4. **Process-restart cache survival.** `load_from_disk` populates BOTH `@cache` and `@persistent_cache` from SQLite — older code only populated the persistent layer, which made every post-restart render fan out to providers. Don't revert that.
 
 5. **`.rerun` config** is shell-split verbatim — no `#` comments. Documentation lives in the [Makefile](Makefile)'s `run` target.
 
-6. **CUSIP filter.** Fidelity sometimes lands 9-digit CUSIPs (e.g. `84679Q106`) in the Symbol column. `SymbolIndex.looks_like_ticker?` filters them out — they aren't quotable so refreshing them just wastes rate-limit budget.
+6. **Specs never touch the real cache.** [spec/spec_helper.rb](spec/spec_helper.rb) (auto-required via `.rspec`) pins `RACK_ENV=test` before any app file loads. In the test env `MarketDataService` persistence is off unless `ENV['MARKET_CACHE_DB']` points at a temp database — see [spec/cache_db_spec.rb](spec/cache_db_spec.rb). (Previously `clear_all_caches!` deleted `data/cache/market_cache.json` and the per-symbol dirs on every `make test`.)
 
-7. **Multi-lot semantics.** PortfolioStore allows multiple lots per symbol. `find(symbol)` returns an aggregated position with weighted-avg cost basis; `lots_for(symbol)` returns each lot. `close_shares_fifo` walks oldest-first and may split the last partially-closed lot.
+7. **CUSIP filter.** Fidelity sometimes lands 9-digit CUSIPs (e.g. `84679Q106`) in the Symbol column. `SymbolIndex.looks_like_ticker?` filters them out — they aren't quotable so refreshing them just wastes rate-limit budget.
 
-8. **Imports replace, manual entries persist.** Fidelity import wipes lots for symbols *in the file* and replaces with the broker's single-lot aggregate. Symbols *not* in the file are left alone — manual `add_lot` calls persist.
+8. **Multi-lot semantics.** PortfolioStore allows multiple lots per symbol. `find(symbol)` returns an aggregated position with weighted-avg cost basis; `lots_for(symbol)` returns each lot. `close_shares_fifo` walks oldest-first and may split the last partially-closed lot.
 
-9. **Historical prefetch on import** is asynchronous (Thread). Don't `Thread.list.each(&:join)` in tests — you'll deadlock on the stdlib Timeout thread. Stub `HistoricalPrefetcher.prefetch_async` instead.
+9. **Imports replace, manual entries persist.** Fidelity import wipes lots for symbols *in the file* and replaces with the broker's single-lot aggregate. Symbols *not* in the file are left alone — manual `add_lot` calls persist.
+
+10. **Historical prefetch on import** is asynchronous (Thread). Don't `Thread.list.each(&:join)` in tests — you'll deadlock on the stdlib Timeout thread. Stub `HistoricalPrefetcher.prefetch_async` instead.
 
 ## Symbols & regions
 

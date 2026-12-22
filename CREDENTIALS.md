@@ -81,7 +81,13 @@ ALERT_NTFY_TOPIC=tmoney-alerts
 # ALERT_SMTP_USER=you@gmail.com
 # ALERT_SMTP_PASS=your-app-password
 # ALERT_SMTP_FROM=you@gmail.com
+
+# Background refresh (Sidekiq) — both optional
+# SESSION_SECRET=<64 hex chars; ruby -rsecurerandom -e 'puts SecureRandom.hex(32)'>
+# REDIS_URL=redis://localhost:6379/2
 ```
+
+`SESSION_SECRET` signs the session cookie the Sidekiq dashboard (`/sidekiq`) needs for CSRF protection. If unset, a random one is generated on each boot (a warning is logged; dashboard sessions then reset on restart). `REDIS_URL` defaults to DB 2 on localhost, a dedicated index so Sidekiq never collides with other local apps on DB 0.
 
 `.env` is also auto-loaded as a fallback, but `.credentials` is the canonical source.
 

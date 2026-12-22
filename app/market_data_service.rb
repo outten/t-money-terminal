@@ -7,9 +7,13 @@ require 'net/http'
 require 'json'
 require 'time'
 require 'fileutils'
+require 'monitor'
 require_relative 'health_registry'
 require_relative 'providers'
 require_relative 'import_snapshot_store'
+require_relative 'cache_db'
+require_relative 'cache_importer'
+require_relative 'provider_budget'
 
 class MarketDataService
   CACHE_TTL          = 3600       # 1 hour during US market hours (09:30–16:00 ET, M-F)
@@ -18,10 +22,20 @@ class MarketDataService
   # weekend, and an evening prime survives until late next morning. Feed
   # fresh broker exports nightly via `make scheduler` if longer windows worry
   # you — explicit imports always re-prime regardless of TTL.
-  CACHE_DIR  = File.expand_path('../../data/cache', __FILE__).freeze
-  CACHE_FILE = File.join(CACHE_DIR, 'market_cache.json').freeze
-  LEGACY_CACHE_FILE = File.expand_path('../../.cache/market_cache.json', __FILE__).freeze
+  CACHE_DIR = File.expand_path('../../data/cache', __FILE__).freeze
+  # SQLite store for this service's cache (see app/cache_db.rb). Override
+  # with ENV['MARKET_CACHE_DB'] — specs point it at a temp file.
+  CACHE_DB  = File.join(CACHE_DIR, 'market_cache.sqlite3').freeze
+
+  # Pre-SQLite JSON caches. Read once, on first boot against an empty
+  # database, by migrate_legacy_json! — never written.
+  CACHE_FILE            = File.join(CACHE_DIR, 'market_cache.json').freeze
+  LEGACY_CACHE_FILE     = File.expand_path('../../.cache/market_cache.json', __FILE__).freeze
   LEGACY_TMP_CACHE_FILE = File.expand_path('../../tmp/market_cache.json', __FILE__).freeze
+  LEGACY_HIERARCHICAL_DIRS = {
+    'quotes' => 'quote', 'historical' => 'candle',
+    'analyst' => 'analyst', 'profiles' => 'profile'
+  }.freeze
 
   REGIONS = {
     us:     %w[SPY QQQ AAPL MSFT GOOGL AMZN NVDA JPM],
@@ -72,6 +86,11 @@ class MarketDataService
     'SAP'  => { price: '218.90', change: '+0.2%', volume: '1100000' },
     'BP'   => { price: '37.80',  change: '-0.4%', volume: '7500000' }
   }.freeze
+
+  # Guards mutation of the in-memory cache: Sidekiq runs 10 threads in one
+  # process and the web server's sync filter merges rows in from the DB.
+  CACHE_LOCK = Monitor.new
+  SYNC_INTERVAL = 15 # seconds between DB syncs from the web process
 
   @cache            = {}
   @cache_timestamp  = nil
@@ -129,17 +148,23 @@ class MarketDataService
     end
 
     def bust_cache!
-      @cache           = {}
-      @cache_timestamp = nil
+      CACHE_LOCK.synchronize do
+        @cache           = {}
+        @cache_timestamp = nil
+      end
       # @persistent_cache and @cache_timestamps are intentionally preserved
     end
 
     # Full reset — wipes all caches including persistent fallback. Use in tests only.
     def clear_all_caches!
-      @cache            = {}
-      @cache_timestamp  = nil
-      @persistent_cache = {}
-      @cache_timestamps = {}
+      CACHE_LOCK.synchronize do
+        @cache            = {}
+        @cache_timestamp  = nil
+        @persistent_cache = {}
+        @cache_timestamps = {}
+        @sync_high_water  = nil
+        @last_sync_at     = nil
+      end
       @yahoo_crumb      = nil
       @yahoo_cookie     = nil
       @yahoo_crumb_fetched_at = nil
@@ -147,15 +172,10 @@ class MarketDataService
       @tiingo_quote_rate_limited_until = nil
       @tiingo_hist_rate_limited_until  = nil
       @av_quote_rate_limited_until     = nil
-      File.delete(CACHE_FILE) if File.exist?(CACHE_FILE)
-      File.delete(LEGACY_CACHE_FILE) if File.exist?(LEGACY_CACHE_FILE)
-      File.delete(LEGACY_TMP_CACHE_FILE) if File.exist?(LEGACY_TMP_CACHE_FILE)
-      
-      # Delete hierarchical cache directories
-      %w[quotes historical analyst profiles other].each do |subdir|
-        dir_path = File.join(CACHE_DIR, subdir)
-        FileUtils.rm_rf(dir_path) if Dir.exist?(dir_path)
-      end
+      # Only touches the configured database. In the test env that's nil
+      # unless MARKET_CACHE_DB points at a temp file, so specs can't wipe
+      # the dev's real cache (the old JSON version deleted data/cache/*).
+      cache_db&.clear!
     rescue StandardError
       nil
     end
@@ -164,18 +184,16 @@ class MarketDataService
     def bust_cache_for_symbol!(symbol)
       keys_to_clear = [symbol, "analyst:#{symbol}", "profile:#{symbol}"] +
                       YAHOO_RANGE_MAP.keys.map { |p| "candle:#{symbol}:#{p}" }
-      keys_to_clear.each do |k|
-        @cache.delete(k)
-        @persistent_cache.delete(k)
-        @cache_timestamps.delete(k)
-
-        # Delete hierarchical cache files
-        type, sym, period = _parse_cache_key(k)
-        delete_cache_entry(type, sym, period)
+      CACHE_LOCK.synchronize do
+        keys_to_clear.each do |k|
+          @cache.delete(k)
+          @persistent_cache.delete(k)
+          @cache_timestamps.delete(k)
+        end
       end
+      delete_persisted(keys_to_clear)
       # If all live-cache entries are gone reset the global timestamp
       @cache_timestamp = nil if @cache.empty?
-      save_to_disk
     end
 
     # Narrower bust — only the candle (historical) keys for a symbol. Used by
@@ -183,15 +201,15 @@ class MarketDataService
     # the quote cache they're about to prime, and without dropping
     # analyst/profile caches that don't change just because a position did.
     def bust_historical_for_symbol!(symbol)
-      YAHOO_RANGE_MAP.keys.each do |period|
-        key = "candle:#{symbol}:#{period}"
-        @cache.delete(key)
-        @persistent_cache.delete(key)
-        @cache_timestamps.delete(key)
-        type, sym, p = _parse_cache_key(key)
-        delete_cache_entry(type, sym, p)
+      keys = YAHOO_RANGE_MAP.keys.map { |period| "candle:#{symbol}:#{period}" }
+      CACHE_LOCK.synchronize do
+        keys.each do |key|
+          @cache.delete(key)
+          @persistent_cache.delete(key)
+          @cache_timestamps.delete(key)
+        end
       end
-      save_to_disk
+      delete_persisted(keys)
     end
 
     # Live-only refresh for a symbol.
@@ -202,6 +220,17 @@ class MarketDataService
                       YAHOO_RANGE_MAP.keys.map { |p| "candle:#{symbol}:#{p}" }
       keys_to_clear.each { |k| @cache.delete(k) }
       @cache_timestamp = nil if @cache.empty?
+    end
+
+    # Drops keys from the live cache only (persistent fallback and the
+    # SQLite row stay), so the next fetch for them hits providers.
+    # Used by RefreshTasks to force a refresh of data that is still "fresh"
+    # by TTL but due by the hourly schedule.
+    def expire_live!(*keys)
+      CACHE_LOCK.synchronize do
+        keys.flatten.each { |k| @cache.delete(k) }
+        @cache_timestamp = nil if @cache.empty?
+      end
     end
 
     # Returns { cached_at: Time|nil, is_stale: bool }
@@ -400,7 +429,8 @@ class MarketDataService
       end
 
       # Tiingo: one call for 5y of daily EOD data, slice into all periods locally
-      if ENV['TIINGO_API_KEY'] && (!@tiingo_hist_rate_limited_until || Time.now >= @tiingo_hist_rate_limited_until)
+      if ENV['TIINGO_API_KEY'] && (!@tiingo_hist_rate_limited_until || Time.now >= @tiingo_hist_rate_limited_until) &&
+         ProviderBudget.allow?(:tiingo)
         api_key    = ENV['TIINGO_API_KEY']
         start_date = Date.today - (5 * 366)
         url = URI("https://api.tiingo.com/tiingo/daily/#{symbol}/prices" \
@@ -627,6 +657,7 @@ class MarketDataService
 
       api_key = ENV['TIINGO_API_KEY']
       return nil unless api_key
+      return nil unless ProviderBudget.allow?(:tiingo)
 
       # Request the last ~7 calendar days of EOD bars so we have at least 2
       # trading sessions to compute the day-over-day change_pct. Without
@@ -696,6 +727,7 @@ class MarketDataService
         warn "[MarketDataService] ALPHA_VANTAGE_API_KEY is not set — skipping Alpha Vantage for #{symbol}" unless test_env?
         return nil
       end
+      return nil unless ProviderBudget.allow?(:alpha_vantage)
 
       url  = URI("https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=#{symbol}&apikey=#{api_key}")
       res  = Net::HTTP.get_response(url)
@@ -749,16 +781,16 @@ class MarketDataService
       ENV['RACK_ENV'] == 'test'
     end
 
-    # Store value in both live cache and persistent fallback cache
+    # Store value in both live cache and persistent fallback cache, and
+    # persist just this one entry (single-row UPSERT — see CacheDB).
     def store_cache(key, value)
-      @cache[key]            = value
-      @persistent_cache[key] = value
-      @cache_timestamps[key] = Time.now
-      save_to_disk
-      
-      # Also write to hierarchical cache
-      type, symbol, period = _parse_cache_key(key)
-      write_cache_entry(type, symbol, value, period)
+      now = Time.now
+      CACHE_LOCK.synchronize do
+        @cache[key]            = value
+        @persistent_cache[key] = value
+        @cache_timestamps[key] = now
+      end
+      persist_entry(key, value, now)
     end
 
     def fetch_analyst_recommendations(symbol)
@@ -893,6 +925,7 @@ class MarketDataService
 
       api_key = ENV['TIINGO_API_KEY']
       return nil unless api_key
+      return nil unless ProviderBudget.allow?(:tiingo)
 
       today  = Date.today
       start_date = case period
@@ -1204,6 +1237,7 @@ class MarketDataService
     def fetch_historical_from_alpha_vantage(symbol, period)
       api_key = ENV['ALPHA_VANTAGE_API_KEY']
       return nil unless api_key
+      return nil unless ProviderBudget.allow?(:alpha_vantage)
 
       # Use weekly series — one API call covers all periods 1m through 5y
       url  = URI("https://www.alphavantage.co/query?function=TIME_SERIES_WEEKLY&symbol=#{symbol}&apikey=#{api_key}")
@@ -1243,77 +1277,55 @@ class MarketDataService
       nil
     end
 
-    # ---- Disk persistence ----
-    
-    # Returns the file path for a hierarchical cache entry
-    def cache_file_path(type, symbol, period = nil)
-      subdir = case type
-               when 'quote'    then 'quotes'
-               when 'analyst'  then 'analyst'
-               when 'profile'  then 'profiles'
-               when 'candle'   then 'historical'
-               else                 'other'
-               end
-      
-      dir = File.join(CACHE_DIR, subdir)
-      FileUtils.mkdir_p(dir) unless test_env?
-      
-      filename = if period
-                   "#{symbol}_#{period}.json"
-                 else
-                   "#{symbol}.json"
-                 end
-      
-      File.join(dir, filename)
+    # ---- Disk persistence (SQLite) ----
+    #
+    # The cache persists to a single SQLite database (CACHE_DB) — one row per
+    # key, written with a single-row UPSERT on every store_cache. See
+    # app/cache_db.rb for why this replaced market_cache.json.
+    #
+    # Persistence is disabled in the test env unless MARKET_CACHE_DB points
+    # at a (temp) database, so specs can never touch the dev's real cache.
+
+    public
+
+    def cache_db_path
+      ENV['MARKET_CACHE_DB'].to_s.empty? ? CACHE_DB : ENV['MARKET_CACHE_DB']
     end
-    
-    # Writes an individual cache entry to disk in hierarchical structure
-    def write_cache_entry(type, symbol, data, period = nil)
-      return if test_env?
-      
-      file_path = cache_file_path(type, symbol, period)
-      payload = {
-        'data' => serialize_value(data),
-        'cached_at' => Time.now.iso8601
-      }
-      
-      File.write(file_path, JSON.generate(payload))
+
+    def persistence_enabled?
+      !test_env? || !ENV['MARKET_CACHE_DB'].to_s.empty?
+    end
+
+    # Memoised per path so specs that swap MARKET_CACHE_DB get a fresh handle.
+    def cache_db
+      return nil unless persistence_enabled?
+      path = cache_db_path
+      if @cache_db.nil? || @cache_db.path != path
+        @cache_db&.close
+        @cache_db = CacheDB.new(path)
+      end
+      @cache_db
+    end
+
+    private
+
+    def persist_entry(key, value, ts)
+      db = cache_db
+      return unless db
+      type, symbol, period = _parse_cache_key(key)
+      db.put(key, type: type, symbol: symbol, period: period,
+                  value: serialize_value(value), cached_at: ts)
     rescue StandardError => e
-      warn "[MarketDataService] Failed to write cache entry to #{file_path}: #{e.message}"
+      warn "[MarketDataService] Failed to persist cache entry #{key}: #{e.message}"
     end
-    
-    # Reads an individual cache entry from disk
-    def read_cache_entry(type, symbol, period = nil)
-      file_path = cache_file_path(type, symbol, period)
-      return nil unless File.exist?(file_path)
-      
-      # Check if file is expired (older than CACHE_TTL)
-      return nil if cache_entry_expired?(file_path)
-      
-      payload = JSON.parse(File.read(file_path))
-      deserialize_value_from_type(type, payload['data'])
+
+    def delete_persisted(keys)
+      cache_db&.delete(keys)
     rescue StandardError => e
-      warn "[MarketDataService] Failed to read cache entry from #{file_path}: #{e.message}" unless test_env?
-      nil
+      warn "[MarketDataService] Failed to delete cache entries #{keys.inspect}: #{e.message}"
     end
-    
-    # Checks if a cache file is expired based on file modification time
-    def cache_entry_expired?(file_path)
-      return true unless File.exist?(file_path)
-      
-      mtime = File.mtime(file_path)
-      (Time.now - mtime) > CACHE_TTL
-    end
-    
-    # Deletes an individual cache entry from disk
-    def delete_cache_entry(type, symbol, period = nil)
-      file_path = cache_file_path(type, symbol, period)
-      File.delete(file_path) if File.exist?(file_path)
-    rescue StandardError => e
-      warn "[MarketDataService] Failed to delete cache entry at #{file_path}: #{e.message}" unless test_env?
-    end
-    
-    # Serializes a value for JSON storage
+
+    # Serializes a value for JSON storage (symbol keys → string keys).
     def serialize_value(value)
       case value
       when Array
@@ -1324,82 +1336,91 @@ class MarketDataService
         value
       end
     end
-    
-    # Deserializes a value based on its type
-    def deserialize_value_from_type(type, value)
-      case type
-      when 'analyst', 'profile'
-        value.is_a?(Hash) ? value.transform_keys(&:to_sym) : value
-      when 'candle'
-        value.is_a?(Array) ? value.map { |h| h.is_a?(Hash) ? h.transform_keys(&:to_sym) : h } : value
-      else
-        value  # quote data keeps string keys as-is
+
+    public
+
+    # Merges rows written by OTHER processes (Sidekiq) into the in-memory
+    # caches. Returns the number of entries applied. A row is skipped when
+    # this process already holds an equal-or-newer copy, so our own writes
+    # are never rolled back. Deletions made elsewhere are not propagated.
+    def sync_from_db!
+      db = cache_db
+      return 0 unless db
+
+      CACHE_LOCK.synchronize do
+        since = (@sync_high_water || Time.at(0)) - 1 # 1s overlap; applying twice is harmless
+        applied = 0
+        newest = @sync_high_water
+        db.changed_since(since).each do |key, raw, ts|
+          next if ts.nil?
+          newest = ts if newest.nil? || ts > newest
+          local = @cache_timestamps[key]
+          next if local && local >= ts
+          value = deserialize_value(key, raw)
+          @persistent_cache[key] = value
+          @cache[key]            = value
+          @cache_timestamps[key] = ts
+          applied += 1
+        end
+        @sync_high_water = newest
+        applied
       end
-    end
-
-    def save_to_disk
-      return if test_env?
-      FileUtils.mkdir_p(File.dirname(CACHE_FILE))
-      payload = {
-        'cache'      => serialize_cache(@persistent_cache),
-        'timestamps' => @cache_timestamps.transform_values { |t| t&.iso8601 }
-      }
-      File.write(CACHE_FILE, JSON.generate(payload))
     rescue StandardError => e
-      warn "[MarketDataService] Failed to save cache to disk: #{e.message}"
+      warn "[MarketDataService] sync_from_db! failed: #{e.message}"
+      0
     end
 
+    # sync_from_db! at most once per SYNC_INTERVAL; cheap enough to call from
+    # a request `before` filter.
+    def sync_from_db_if_due!(now: Time.now)
+      return 0 unless cache_db
+      due = CACHE_LOCK.synchronize do
+        next false if @last_sync_at && now - @last_sync_at < SYNC_INTERVAL
+        @last_sync_at = now
+        true
+      end
+      due ? sync_from_db! : 0
+    end
+
+    private
+
+    # Loads every persisted entry into BOTH @persistent_cache and @cache.
+    # Seeding the live cache matters: cache_entry_fresh? still gates by
+    # timestamp, so stale entries get discarded on first read, but fresh ones
+    # avoid a provider round-trip on every /portfolio view post-restart.
+    #
+    # On first run against an empty database, imports the legacy JSON caches
+    # (market_cache.json + the per-symbol mirror) so no warm data is lost.
     def load_from_disk
-      # Try to load from monolithic cache files (current or legacy locations)
-      source_file = if File.exist?(CACHE_FILE)
-                      CACHE_FILE
-                    elsif File.exist?(LEGACY_CACHE_FILE)
-                      LEGACY_CACHE_FILE
-                    elsif File.exist?(LEGACY_TMP_CACHE_FILE)
-                      LEGACY_TMP_CACHE_FILE
-                    else
-                      nil
-                    end
+      db = cache_db
+      return unless db
 
-      if source_file
-        payload    = JSON.parse(File.read(source_file))
-        raw_cache  = payload['cache']      || {}
-        raw_stamps = payload['timestamps'] || {}
+      migrate_legacy_json!(db) if db.count.zero?
 
-        raw_cache.each do |k, v|
-          value = deserialize_value(k, v)
-          @persistent_cache[k] = value
-          # Also seed the live cache so read_live_cache can serve from disk
-          # immediately after a process restart. cache_entry_fresh? still
-          # gates by timestamp, so stale entries get discarded on first read
-          # rather than served — but fresh ones avoid an unnecessary network
-          # round-trip on every /portfolio view post-restart.
-          @cache[k] = value
+      CACHE_LOCK.synchronize do
+        @sync_high_water = Time.now
+        db.each_entry do |key, raw, ts|
+          value = deserialize_value(key, raw)
+          @persistent_cache[key] = value
+          @cache[key]            = value
+          @cache_timestamps[key] = ts
         end
-        raw_stamps.each do |k, ts|
-          @cache_timestamps[k] = ts ? Time.parse(ts) : nil
-        end
-
-        # One-time migration: write legacy cache into the new location.
-        save_to_disk if source_file != CACHE_FILE
       end
     rescue StandardError => e
-      warn "[MarketDataService] Failed to load cache from disk: #{e.message}"
+      warn "[MarketDataService] Failed to load cache from #{cache_db_path}: #{e.message}"
     end
 
-    def serialize_cache(cache_hash)
-      cache_hash.transform_values do |v|
-        case v
-        when Array
-          v.map { |item| item.is_a?(Hash) ? item.transform_keys(&:to_s) : item }
-        when Hash
-          v.transform_keys(&:to_s)
-        else
-          v
-        end
-      end
+    # One-time import of the pre-SQLite JSON caches on first boot against an
+    # empty database. Same code path (and duplicate rules) as `make import-cache`
+    # — see app/cache_importer.rb. Legacy files are left in place.
+    def migrate_legacy_json!(db)
+      result = CacheImporter.run(db: db)
+      return if result.written.zero?
+      puts "[MarketDataService] Imported #{result.written} legacy JSON cache entries into #{db.path}" unless test_env?
+    rescue StandardError => e
+      warn "[MarketDataService] Legacy cache import failed: #{e.message}"
     end
-
+    
     def deserialize_value(key, value)
       if key.start_with?('analyst:', 'profile:')
         value.is_a?(Hash) ? value.transform_keys(&:to_sym) : value
@@ -1424,17 +1445,14 @@ class MarketDataService
       end
     end
 
-    # Load disk cache immediately at class load so data survives restarts.
-    # Must be defined AFTER load_from_disk so it can call it.
+    # Load the persisted cache immediately at class load so data survives
+    # restarts. Must be defined AFTER load_from_disk so it can call it.
     def _boot_load
-      if File.exist?(CACHE_FILE)
-        load_from_disk
-        puts "[MarketDataService] Cache loaded from #{CACHE_FILE} (#{@persistent_cache.size} entries)"
-      else
-        puts "[MarketDataService] No disk cache found at #{CACHE_FILE} — starting with empty cache"
-      end
+      return unless persistence_enabled?
+      load_from_disk
+      puts "[MarketDataService] Cache loaded from #{cache_db_path} (#{@persistent_cache.size} entries)" unless test_env?
     rescue StandardError => e
-      warn "[MarketDataService] Failed to load disk cache at #{CACHE_FILE}: #{e.message}"
+      warn "[MarketDataService] Failed to load cache at #{cache_db_path}: #{e.message}"
     end
   end
 

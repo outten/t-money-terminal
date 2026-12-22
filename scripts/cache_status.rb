@@ -2,8 +2,8 @@
 # scripts/cache_status.rb
 #
 # Print a summary of the on-disk + in-memory cache state.
-# Shows both the hierarchical cache structure and monolithic cache stats.
-# Does NOT start the web server — reads the cache files directly.
+# Shows the SQLite cache database stats and any leftover legacy JSON files.
+# Does NOT start the web server — reads the cache database directly.
 #
 # Usage:
 #   bundle exec ruby scripts/cache_status.rb
@@ -20,40 +20,37 @@ require 'market_data_service'
 
 entries = MarketDataService.cache_summary
 
-# Show hierarchical cache directory stats
-cache_dir = MarketDataService::CACHE_DIR
-hierarchical_files = Dir.glob(File.join(cache_dir, '**', '*.json'))
+# SQLite cache database stats
+db_path = MarketDataService.cache_db_path
+db      = MarketDataService.cache_db
 
 puts
 puts "=" * 90
 puts "CACHE STATUS REPORT"
 puts "=" * 90
 puts
-puts "Hierarchical Cache Directory: #{cache_dir}"
-if hierarchical_files.any?
-  total_size_kb = hierarchical_files.sum { |f| File.size(f) } / 1024.0
-  puts "  Files: #{hierarchical_files.length} (#{total_size_kb.round(1)} KB total)"
-  
-  # Group by subdirectory
-  %w[quotes historical analyst profiles].each do |subdir|
-    subdir_files = hierarchical_files.select { |f| f.include?("/#{subdir}/") }
-    next if subdir_files.empty?
-    subdir_size_kb = subdir_files.sum { |f| File.size(f) } / 1024.0
-    puts "    #{subdir.ljust(12)}: #{subdir_files.length.to_s.rjust(3)} files (#{subdir_size_kb.round(1)} KB)"
+puts "Cache Database: #{db_path}"
+if db && File.exist?(db_path)
+  puts "  Size   : #{(db.size_bytes / 1024.0).round(1)} KB"
+  puts "  Entries: #{db.count}"
+  db.counts_by_type.sort.each do |type, n|
+    puts "    #{type.ljust(12)}: #{n.to_s.rjust(5)}"
   end
 else
-  puts "  (No hierarchical cache files found)"
+  puts "  (not found — it is created on first cache write)"
 end
 puts
 
-# Show monolithic cache file stats (if exists)
-if File.exist?(MarketDataService::CACHE_FILE)
-  disk_size = (File.size(MarketDataService::CACHE_FILE) / 1024.0).round(1)
-  puts "Monolithic Cache File: #{MarketDataService::CACHE_FILE} (#{disk_size} KB)"
-else
-  puts "Monolithic Cache File: (not found)"
+# Legacy JSON caches (pre-SQLite). Imported once on first boot; safe to
+# delete afterwards.
+legacy = [MarketDataService::CACHE_FILE] +
+         MarketDataService::LEGACY_HIERARCHICAL_DIRS.keys.map { |d| File.join(MarketDataService::CACHE_DIR, d) }
+legacy = legacy.select { |p| File.exist?(p) }
+if legacy.any?
+  puts "Legacy JSON caches still on disk (already migrated; safe to delete):"
+  legacy.each { |p| puts "  #{p}" }
+  puts
 end
-puts
 
 if entries.empty?
   puts "In-memory cache is empty. No entries loaded."

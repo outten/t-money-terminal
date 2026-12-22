@@ -37,10 +37,13 @@ See [CREDENTIALS.md](CREDENTIALS.md) for the full walkthrough including the FMP 
 ## 4. Run
 
 ```bash
-make run                # auto-reloads on file changes → http://localhost:4567
+make run                # web app, auto-reloads → http://localhost:4567
+make sidekiq            # (second terminal) background refresh + alert checks; needs Redis
 ```
 
 `make run` and `make dev` are aliases. Use `make serve` for a one-shot run with no auto-reload.
+
+With `make sidekiq` running, cached data refreshes itself at the top of every hour, Monday–Friday (US Eastern): only symbols whose data is actually due get a job. Open the **Sidekiq** link in the menu bar to watch workers, see the schedule (Cron tab), or click *Enqueue now*. Without it, nothing refreshes in the background and the app shows whatever is cached.
 
 ---
 
@@ -181,7 +184,8 @@ The contract: page renders never fire providers. To pull fresh data you trigger 
 | **`/admin/cache` → Refresh one symbol form** | Same as ↻ but type the symbol directly. |
 | **`make refresh-all`** | Same as Refresh ALL but from the CLI. |
 | **`make refresh-symbol SYMBOL=AAPL`** | Same as ↻. |
-| **`make scheduler TIER=quotes`** | Tiered refresh; tiers are `quotes`, `fundamentals`, `analyst`, `macro`, `alerts`, `all`. Suitable for cron / launchd. |
+| **`make sidekiq`** | Hourly (Mon–Fri) background refresh of everything that's due; alert checks every 15 min in market hours. |
+| **`make scheduler TIER=quotes`** | One-off tiered refresh; tiers are `quotes`, `fundamentals`, `analyst`, `macro`, `all`. |
 | **A Fidelity import** | Implicitly: primes quote cache + busts historicals + spawns prefetch thread. |
 
 Fidelity import is the most efficient way to refresh — it covers exactly the symbols you actually hold, with broker-authoritative prices.
@@ -191,7 +195,7 @@ Fidelity import is the most efficient way to refresh — it covers exactly the s
 ## 8. Price alerts
 
 1. On `/analysis/:symbol`, enter a threshold (e.g. "alert when AAPL is above $250").
-2. Run `make check-alerts` (or schedule it via cron — `*/15 9-16 * * 1-5` is the suggested rhythm during market hours).
+2. With `make sidekiq` running, alerts are checked every 15 minutes during market hours (weekdays 09:30–16:00 ET). `make check-alerts` runs one check on demand.
 3. Triggered alerts append to `data/alerts_triggered.log`.
 4. **Optional delivery**: configure `ALERT_NTFY_TOPIC`, `ALERT_WEBHOOK_URL`, or `ALERT_EMAIL_TO` + `ALERT_SMTP_*` and the alert checker will dispatch via [Notifiers](app/notifiers.rb).
 
