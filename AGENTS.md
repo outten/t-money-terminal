@@ -201,7 +201,7 @@ public/                    # style.css + app.js (chart) + features.js (search/wa
 scripts/                   # refresh_cache, refresh_providers, scheduler, check_alerts, cache_status
 spec/                      # 28 spec files, 636 examples (cache_db_spec.rb covers CacheDB + MarketDataService persistence + CacheImporter de-duplication + legacy JSON migration; tax_lot_spec.rb covers TaxLot/WashSale/Benchmark; tax_harvest_spec.rb covers ProfileStore+TaxHarvester+routes; portfolio_history_spec.rb covers PortfolioHistory + Fidelity backfill + history routes including account_breakdown / expense_ratio_audit; retirement_projection_spec.rb covers required-CAGR math + inflation handling; asset_class_mapper_spec.rb covers symbol+description classification + individual_stock?; account_classifier_spec.rb covers tax-kind normalization; expense_ratio_map_spec.rb covers ER coverage)
 data/                      # All app state (git-ignored except hierarchical cache structure markers)
-.github/workflows/ci.yml   # GitHub Actions — RSpec + scripts syntax check on push to main + every PR
+.github/workflows/ci.yml   # GitHub Actions — disabled (commented out); run `make test` locally
 ```
 
 ## Testing
@@ -214,7 +214,7 @@ bundle exec rspec spec/feature_spec.rb:42  # one example
 
 Tests run with `ENV['RACK_ENV'] = 'test'`. CacheStore + Throttle + HealthRegistry + HistoricalPrefetcher are no-ops in test env unless explicitly opted in via env var (`HEALTH_REGISTRY=1`, `HISTORICAL_PREFETCH=1`, `MARKET_OPEN=1`).
 
-CI is configured at [.github/workflows/ci.yml](.github/workflows/ci.yml) — runs on push to `main` and every PR.
+CI is disabled: [.github/workflows/ci.yml](.github/workflows/ci.yml) is commented out. Run `make test` before opening a PR.
 
 ## Common gotchas
 
