@@ -211,7 +211,7 @@ spec/                         # RSpec — 636 examples across 28 spec files
 data/cache/                   # market_cache.sqlite3 (MarketDataService) + per-provider JSON caches
 data/imports/                 # Broker import snapshots (audit + drift)
 data/imports/fidelity/        # Drop your Fidelity Portfolio_Positions_*.csv here, alongside the JSON snapshots they produce
-.github/workflows/ci.yml      # GitHub Actions — RSpec + scripts syntax check on every PR
+.github/workflows/ci.yml      # GitHub Actions — disabled (commented out); run `make test` locally
 ```
 
 ---

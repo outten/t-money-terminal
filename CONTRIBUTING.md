@@ -13,7 +13,7 @@ git add <files>                       # stage explicitly, not -A
 git commit -m "..."                   # see commit-message style below
 git push -u origin outten/TODO-NNN
 gh pr create --base main --head ...   # see PR body template below
-# wait for CI green, then:
+# after review:
 gh pr merge <N> --rebase --delete-branch
 git checkout main && git pull --ff-only origin main && git remote prune origin
 ```
@@ -118,7 +118,6 @@ gh pr create --base main --head outten/TODO-NNN \
 
 ## Test plan
 - [x] `make test` — <suite count>
-- [ ] CI passes
 - [ ] <user-visible verification step>
 - [ ] <user-visible verification step>
 
@@ -138,18 +137,7 @@ PR body conventions:
 
 ## 6. CI
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every PR:
-- `bundle install` (cached on `Gemfile.lock`)
-- Ruby syntax check on `scripts/*.rb`
-- Full RSpec suite
-
-CI is required to be green before merge. If it fails:
-- Don't disable / skip the failing test.
-- Fix the underlying issue, push the fix to the same branch, CI re-runs
-  automatically.
-- If you broke the cache-only render contract,
-  [spec/portfolio_perf_spec.rb](spec/portfolio_perf_spec.rb) will tell you
-  exactly which assertion failed.
+GitHub Actions is disabled — [.github/workflows/ci.yml](.github/workflows/ci.yml) is commented out. `make test` locally (0 failures) is the gate before opening a PR. If you broke the cache-only render contract, [spec/portfolio_perf_spec.rb](spec/portfolio_perf_spec.rb) names the failing assertion. Don't skip failing tests.
 
 ## 7. Merge
 
