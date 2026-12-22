@@ -87,6 +87,7 @@ module AlertsStore
       list = read_unlocked
       alert = list.find { |a| a[:id] == id.to_s }
       return nil unless alert
+      return nil if alert[:triggered_at] # already fired (overlapping/retried run): don't re-notify
 
       alert[:triggered_at] = Time.now.utc.iso8601
       alert[:last_price]   = price.to_f

@@ -76,7 +76,8 @@ Drop a `Portfolio_Positions_<Mmm>-<DD>-<YYYY>.csv` in `data/imports/fidelity/` (
 
 - **Universal search** — type-ahead over the curated universe, auto-discovery for unknown tickers (`POST /api/symbols/discover` adds them as extensions)
 - **Watchlist** — server-persisted to `data/watchlist.json`; live quotes on dashboard + ☆/★ toggle on `/analysis/:symbol`
-- **Price alerts** — threshold alerts at `data/alerts.json`; `make check-alerts` evaluates and dispatches via configured Notifiers (webhook, ntfy.sh, SMTP)
+- **Price alerts** — threshold alerts at `data/alerts.json`; evaluated every 15 min during market hours by Sidekiq (`CheckAlertsJob`), or on demand with `make check-alerts`; dispatched via configured Notifiers (webhook, ntfy.sh, SMTP)
+- **Background refresh** — `make sidekiq` runs 10 workers; at the top of every hour, Mon–Fri (US Eastern), a coordinator enqueues one job per symbol per kind of data that is due (quote, profile/analyst, history, fundamentals) plus one for FRED/Stooq/earnings. Dashboard at `/sidekiq` (menu link "Sidekiq"; Cron tab shows the schedule and has "Enqueue now"). Needs a local Redis.
 - **Compare mode** — `/compare?symbols=AAPL,MSFT,GOOGL&period=1y`, rebased to 100 (≤ 6 symbols)
 - **Correlation heatmap** — `/correlations` page; HTML-table render with diverging red/white/green colormap
 - **CSV export** — `/api/export/:symbol/:period.csv` returns OHLCV + every indicator series for the chart's currently-displayed period
@@ -88,9 +89,9 @@ The cache is the source of truth for page rendering:
 - `MarketDataService.quote_cached(symbol)` — strict TTL-bypassing read used by `/portfolio`. Layered fallback: `@cache → @persistent_cache → broker snapshot → nil`. Never fires a provider call on render.
 - **Market-aware TTL** — 1 h during US market hours (M–F 09:30–16:00 ET), **12 h** when closed. A Friday-close prime stays valid all weekend.
 - **FMP paywall tombstone** — on HTTP 402 we write a 24 h tombstone at `data/cache/fmp/_paywalled_/<SYM>.txt`; future requests for that symbol short-circuit before HTTP. Re-tested daily.
-- **`load_from_disk`** seeds both `@cache` and `@persistent_cache`, so quotes survive process restarts (rerun reload, Puma recycle).
+- **`load_from_disk`** seeds both `@cache` and `@persistent_cache` from the SQLite cache (`data/cache/market_cache.sqlite3`), so quotes survive process restarts (rerun reload, Puma recycle).
 
-The only network events are: explicit imports, the scheduler (`make scheduler`), the `/admin/refresh/*` buttons, and first-view `/analysis/:symbol` for symbols not yet in cache. **Page renders never fan out.**
+The only network events are: explicit imports, Sidekiq jobs (`make sidekiq`), the scheduler script (`make scheduler`), the `/admin/refresh/*` buttons, and first-view `/analysis/:symbol` for symbols not yet in cache. **Page renders never fan out.**
 
 ---
 
@@ -124,10 +125,11 @@ The only network events are: explicit imports, the scheduler (`make scheduler`),
 git clone <repo-url>
 cd t-money-terminal
 make install
-make run                   # auto-reload on file changes → http://localhost:4567
+make run                   # web app, auto-reload → http://localhost:4567 (Sidekiq UI at /sidekiq)
+make sidekiq               # background refresh worker (needs Redis; run in a second terminal)
 ```
 
-`make run` and `make dev` are aliases — both launch under `rerun`, which restarts on edits to `app/`, `views/`, `public/`, `scripts/`. Watch / ignore patterns live in [.rerun](.rerun) (cache writes under `data/` are ignored). Use `make serve` for a one-shot run with no auto-reload.
+`make run` and `make dev` are aliases — both launch Puma (`config/puma.rb`, bound to 127.0.0.1) under `rerun`, which restarts on edits to `app/`, `views/`, `public/`, `scripts/`, `config/`. Watch / ignore patterns live in [.rerun](.rerun) (cache writes under `data/` are ignored). Use `make serve` for a one-shot run with no auto-reload.
 
 ### Credentials
 
@@ -156,14 +158,16 @@ See [CREDENTIALS.md](CREDENTIALS.md) for signup walkthroughs and the FMP free-ti
 ### Common tasks
 
 ```bash
-make test                        # RSpec suite (currently 560 examples)
+make test                        # RSpec suite (currently 636 examples)
 make refresh-cache               # Warm market-data cache for the universe
 make refresh-providers           # Warm FMP / FRED / News / Stooq caches
 make refresh-all                 # Both, in one shot — REGIONS ∪ portfolio ∪ watchlist
 make refresh-symbol SYMBOL=AAPL  # Warm a single symbol end-to-end
-make scheduler TIER=quotes       # Tiered cache refresh (quotes/fundamentals/analyst/macro/alerts/all)
+make sidekiq                     # Background refresh + alert worker (10 threads, hourly Mon–Fri ET)
+make scheduler TIER=quotes       # Ad-hoc tiered refresh (quotes/fundamentals/analyst/macro/all)
 make cache-status                # Report cache age / staleness
-make check-alerts                # Evaluate active price alerts; dispatch via Notifiers
+make import-cache                # Load JSON caches into SQLite (SOURCE=dir, DRY_RUN=1); skips duplicates
+make check-alerts                # One-off evaluation of active price alerts (no Redis needed); dispatch via Notifiers
 ```
 
 The `/admin/cache` page also has interactive buttons: **Refresh one symbol** (synchronous), **Refresh ALL caches** (background thread with live progress banner), and a per-row ↻ button on every cache entry.
@@ -175,7 +179,8 @@ The `/admin/cache` page also has interactive buttons: **Refresh one symbol** (sy
 ```
 app/
   main.rb                     # Sinatra routes (TMoneyTerminal class)
-  market_data_service.rb      # Provider waterfall + hierarchical cache + market-aware TTL + quote_cached
+  market_data_service.rb      # Provider waterfall + cache + market-aware TTL + quote_cached
+  cache_db.rb                 # SQLite persistence for the market-data cache (WAL; one row per key)
   recommendation_service.rb   # BUY/HOLD/SELL signal — analyst-aware, with cached_only mode for /portfolio
   providers/                  # FMP, Polygon, FRED, News, Stooq, EDGAR + shared cache_store / throttle / http_client
   analytics/                  # Indicators, risk, Black-Scholes (pure Ruby)
@@ -202,8 +207,8 @@ app/
 views/                        # ERB templates with shared layout
 public/                       # style.css, app.js (chart), features.js (search/watchlist/alerts/portfolio)
 scripts/                      # refresh_cache, refresh_providers, scheduler, check_alerts, cache_status
-spec/                         # RSpec — 560 examples across 20 spec files
-data/cache/                   # Hierarchical disk cache
+spec/                         # RSpec — 636 examples across 28 spec files
+data/cache/                   # market_cache.sqlite3 (MarketDataService) + per-provider JSON caches
 data/imports/                 # Broker import snapshots (audit + drift)
 data/imports/fidelity/        # Drop your Fidelity Portfolio_Positions_*.csv here, alongside the JSON snapshots they produce
 .github/workflows/ci.yml      # GitHub Actions — RSpec + scripts syntax check on every PR

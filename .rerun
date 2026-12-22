@@ -2,6 +2,7 @@
 --dir views
 --dir public
 --dir scripts
+--dir config
 --pattern **/*.{rb,erb,js,css,yml,ru}
 --ignore data/*
 --ignore tmp/*

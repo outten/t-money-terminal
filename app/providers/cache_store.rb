@@ -42,10 +42,15 @@ module Providers
       return value if test_env?
 
       file = path(namespace, key)
-      File.write(file, JSON.generate('data' => value, 'cached_at' => Time.now.iso8601))
+      # Write-to-tmp-then-rename so a crash or a concurrent reader in another
+      # process (web server vs. scheduler) never sees a half-written file.
+      tmp = "#{file}.#{Process.pid}.#{Thread.current.object_id}.tmp"
+      File.write(tmp, JSON.generate('data' => value, 'cached_at' => Time.now.iso8601))
+      File.rename(tmp, file)
       value
     rescue StandardError => e
       warn "[Providers::CacheStore] write failed for #{namespace}/#{key}: #{e.message}"
+      File.delete(tmp) if tmp && File.exist?(tmp)
       value
     end
 

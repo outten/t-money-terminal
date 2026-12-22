@@ -1,4 +1,4 @@
-.PHONY: run dev serve test install refresh-cache refresh-providers refresh-all refresh-symbol cache-status check-alerts scheduler
+.PHONY: run dev serve sidekiq test install refresh-cache refresh-providers refresh-all refresh-symbol cache-status import-cache check-alerts scheduler
 
 install:
 	bundle install
@@ -12,12 +12,19 @@ install:
 #   --pattern *.{rb,erb,js,css,...}  narrower than rerun's default; ignores .md
 #   --ignore data/* tmp/* .cache/*   skip cache + state writes (no thrashing)
 # `make dev` is an alias kept for muscle memory.
+# Serves the app at / and the Sidekiq Web UI at /sidekiq (see config.ru).
 run dev:
-	bundle exec rerun 'ruby app/main.rb'
+	bundle exec rerun -- bundle exec puma -C config/puma.rb
 
 # Plain server with no auto-reload — rare, e.g. when profiling startup time.
 serve:
-	bundle exec ruby app/main.rb
+	bundle exec puma -C config/puma.rb
+
+# Background refresh worker: 10 threads, hourly cron (Mon–Fri ET) + alert checks.
+# Needs Redis (REDIS_URL, default redis://localhost:6379/2). Run alongside
+# `make run`; the "Sidekiq" menu link opens its dashboard.
+sidekiq:
+	bundle exec sidekiq -r ./config/sidekiq_boot.rb -C config/sidekiq.yml
 
 test:
 	bundle exec rspec
@@ -48,8 +55,17 @@ refresh-symbol:
 cache-status:
 	bundle exec ruby scripts/cache_status.rb
 
-# Evaluate all active price alerts. Schedule via cron for periodic checks:
-#   */15 9-16 * * 1-5  cd /path/to/t-money-terminal && make check-alerts
+# Load JSON caches (market_cache.json + quotes/ historical/ analyst/ profiles/)
+# into data/cache/market_cache.sqlite3. Never loads duplicates: one row per key,
+# newest copy wins, identical/older copies are skipped. Safe to re-run.
+#   make import-cache
+#   make import-cache SOURCE=/path/to/restored/cache
+#   make import-cache DRY_RUN=1
+import-cache:
+	bundle exec ruby scripts/import_cache.rb $(if $(SOURCE),--source "$(SOURCE)") $(if $(DRY_RUN),--dry-run)
+
+# One-off evaluation of all active price alerts (no Redis needed). Sidekiq runs
+# the same check every 15 min during market hours.
 check-alerts:
 	bundle exec ruby scripts/check_alerts.rb
 
@@ -58,8 +74,7 @@ check-alerts:
 #   make scheduler TIER=fundamentals
 #   make scheduler TIER=analyst
 #   make scheduler TIER=macro
-#   make scheduler TIER=alerts
 #   make scheduler TIER=all
-# See scripts/scheduler.rb for cron / launchd installation examples.
+# Ad-hoc / cron use; the hourly refresh itself runs in Sidekiq (make sidekiq).
 scheduler:
 	bundle exec ruby scripts/scheduler.rb --tier=$(TIER) $(OPTS)

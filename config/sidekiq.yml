@@ -1,0 +1,24 @@
+# Sidekiq server config (make sidekiq). See openspec/changes/sidekiq-hourly-refresh.
+#
+# concurrency 10 = ten worker threads in one process. The `slow` queue (history
+# + fundamentals, mostly waiting on Polygon/Yahoo throttles) is additionally
+# capped at 3 concurrent jobs by the :slow_providers throttle strategy
+# (app/jobs/throttles.rb), so quote/profile jobs always have free workers.
+:concurrency: 10
+:queues:
+  - [fast, 3]
+  - [slow, 1]
+
+# Loaded by config/sidekiq_boot.rb into sidekiq-cron on server boot.
+# Cron lines pin America/New_York: outside Rails sidekiq-cron defaults to UTC.
+:schedule:
+  refresh_hourly:
+    cron: "0 * * * 1-5 America/New_York"
+    class: HourlyRefreshJob
+    queue: fast
+    description: "Weekday hourly refresh: enqueue one job per due (symbol, kind)"
+  check_alerts:
+    cron: "*/15 9-16 * * 1-5 America/New_York"
+    class: CheckAlertsJob
+    queue: fast
+    description: "Weekday market-hours price-alert check (every 15 min)"

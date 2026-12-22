@@ -3,7 +3,7 @@
 **Scope constraints**
 - Free APIs only. Rate limits absorbed in code (caching + throttling — see [app/market_data_service.rb](app/market_data_service.rb), [app/providers/cache_store.rb](app/providers/cache_store.rb)).
 - New data categories get their own `data/cache/<namespace>/` subdirectory.
-- Single-user, file-backed state under `data/`. Multi-user rebuild = SQLite, out of scope.
+- Single-user, file-backed state under `data/`; the market-data cache lives in SQLite (`data/cache/market_cache.sqlite3`). Multi-user rebuild out of scope.
 - **Page renders must never fire providers** — broker imports + scheduler + first-view `/analysis/:symbol` are the only network events. See `MarketDataService.quote_cached` and the cache-only contract in [README.md](README.md).
 
 **Legend** — **[P0]** core value · **[P1]** high ROI · **[P2]** nice-to-have · **[P3]** stretch.
@@ -21,7 +21,7 @@
 
 ### [PR #1](https://github.com/outten/t-money-terminal/pull/1) — operational layer
 - Initial portfolio (single-position-per-symbol, superseded by multi-lot in PR #3).
-- Background scheduler ([scripts/scheduler.rb](scripts/scheduler.rb), `--tier=quotes|fundamentals|analyst|macro|alerts|all`).
+- Background scheduler ([scripts/scheduler.rb](scripts/scheduler.rb), `--tier=quotes|fundamentals|analyst|macro|all`; alerts moved to Sidekiq).
 - Alert notifications ([app/notifiers.rb](app/notifiers.rb): webhook / ntfy / SMTP).
 - Provider health ([app/health_registry.rb](app/health_registry.rb)) + `/admin/health`.
 - Dividend-adjusted total return — `:adj_close` plumbed through Yahoo / Tiingo / FMP.
@@ -71,6 +71,26 @@
 - **Sell preview** — `POST /api/portfolio/sell/preview` returns the breakdown (short/long P&L + wash-sale flags) without committing.
 - `/portfolio` summary cards split realized YTD by short vs long. `/trades` page shows holding-period badges + wash-sale warnings inline.
 - 22 new tests in [spec/tax_lot_spec.rb](spec/tax_lot_spec.rb).
+
+### [Unreleased] — Sidekiq hourly refresh + price alerts (openspec: sidekiq-hourly-refresh)
+- `make sidekiq` (Redis, 10 threads): at the top of each hour Mon–Fri ET, `HourlyRefreshJob` enqueues one job per due (symbol, kind) — quote, profile/analyst, history, fundamentals — and one global job (FRED / Stooq / earnings). Per-(kind, symbol) Redis locks prevent duplicates; history + fundamentals share a 3-slot throttle; daily provider budgets (Alpha Vantage 25, FMP 240, Tiingo 950) keep free tiers intact.
+- Price alerts run in Sidekiq every 15 min during market hours (`AlertChecker`, `CheckAlertsJob`); `make check-alerts` still works without Redis. `AlertsStore.mark_triggered` no longer re-fires an already-triggered alert.
+- Web: `config.ru` + Puma (`make run`/`serve`) mount the app at `/` and Sidekiq Web at `/sidekiq`; new **Sidekiq** menu link. The web process syncs rows written by Sidekiq from SQLite every ≤ 15 s.
+- New: `MarketClock` (real Eastern time; the old fixed UTC−5 helper stays only for cache TTLs), `RefreshTasks` (shared by jobs and `scripts/scheduler.rb`, whose `alerts` tier is gone), `ProviderBudget`, `CacheDB#changed_since`.
+- **`ImportSnapshotStore.read_path` memoized** per path (invalidated by mtime+size): `/portfolio` re-parsed the 24 Fidelity snapshot JSONs ~17,700 times per render (7.5 s); now each file is parsed once (~0.4 s). Returned snapshots are deep-frozen and shared — `dup` before mutating.
+- 58 new specs; Sidekiq specs run without Redis.
+
+**Tests:** 636 examples, 0 failures across 28 spec files.
+
+### [Unreleased] — SQLite market-data cache + specs stop wiping the real cache
+- **Problem**: `MarketDataService.store_cache` rewrote the entire ~57 MB `data/cache/market_cache.json` on *every* cache write (thousands of times per `make refresh-all`), with a plain non-atomic `File.write` that the web server and scheduler processes could race on — a torn file made `load_from_disk` silently boot empty. The same data was also mirrored per-symbol under `quotes/`, `historical/`, `analyst/`, `profiles/`.
+- **Fix**: [app/cache_db.rb](app/cache_db.rb) — SQLite (WAL + `busy_timeout`) at `data/cache/market_cache.sqlite3`, one row per cache key. `store_cache` is a single-row UPSERT; busts delete rows; `load_from_disk` reads all rows into both in-memory layers. Legacy JSON caches are imported once on first boot against an empty DB and left in place (`make cache-status` lists leftovers — safe to delete). `sqlite3` gem added.
+- **`Providers::CacheStore`** writes are now tmp-then-rename (atomic) too.
+- **`make import-cache [SOURCE=dir] [DRY_RUN=1]`** — [scripts/import_cache.rb](scripts/import_cache.rb) + [app/cache_importer.rb](app/cache_importer.rb) load JSON caches (e.g. a restored backup) into SQLite without duplicates: one row per key, newest copy across files wins, identical/older-than-stored copies skipped, idempotent re-runs. The first-boot migration uses the same importer.
+- **Test isolation fix**: `clear_all_caches!` deleted the dev's real `market_cache.json` + per-symbol cache dirs on every `make test`, because several specs never set `RACK_ENV=test` and `make test` doesn't export it. New [spec/spec_helper.rb](spec/spec_helper.rb) (via `.rspec`) pins the test env; persistence is off in tests unless `MARKET_CACHE_DB` points at a temp DB. Also stubbed the FMP/Polygon fetchers in a `services_spec` example that made real network calls when run in isolation.
+- 18 new tests in [spec/cache_db_spec.rb](spec/cache_db_spec.rb): importer de-duplication (newest wins across files, idempotent re-run, older/newer vs stored, dry run, invalid files), CRUD/upsert, WAL mode, two forked processes writing concurrently, one-row-per-write, restart round-trip for every cache shape, symbol busts, legacy migration (precedence + no re-import), and `clear_all_caches!` leaving the real cache alone.
+
+**Tests:** 578 examples, 0 failures across 21 spec files. (Superseded by the Sidekiq entry above.)
 
 ### [PR #19] — One-click "Re-analyze" button + consolidate to one Fidelity directory
 - **Re-analyze button**. Three buttons across two pages (latest-import, backfill, admin-refresh-all) each covered part of "rebuild from CSVs." `FidelityImporter.reanalyze!` ([app/fidelity_importer.rb](app/fidelity_importer.rb)) orchestrates the full pipeline: force-rewrites every JSON snapshot via `parse(path)` + `ImportSnapshotStore.write`, then calls the existing `import!(path: latest)` to handle PortfolioStore + cache priming + historical prefetch in one shot. `POST /portfolio/reanalyze` route + a "Re-analyze all N Fidelity files" button on `/portfolio` with confirmation dialog + success banner.

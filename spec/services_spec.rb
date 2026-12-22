@@ -366,6 +366,8 @@ RSpec.describe MarketDataService do
 
       allow(MarketDataService).to receive(:prefetch_all_historical).and_return({})
       allow(MarketDataService).to receive(:fetch_historical_from_yahoo).and_return(nil)
+      allow(MarketDataService).to receive(:fetch_historical_from_fmp).and_return(nil)
+      allow(MarketDataService).to receive(:fetch_historical_from_polygon).and_return(nil)
       allow(MarketDataService).to receive(:fetch_historical_from_finnhub).and_return(nil)
       allow(MarketDataService).to receive(:fetch_historical_from_tiingo).and_return(nil)
       allow(MarketDataService).to receive(:fetch_historical_from_alpha_vantage).and_return(nil)
