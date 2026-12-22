@@ -24,4 +24,8 @@ Can you explain?
 
 ----
 
-...
+When turning on skim mode, it reverts to page 1 even if you are on page 2. Can you investigate?
+
+----
+
+

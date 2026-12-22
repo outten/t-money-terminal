@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_scripts_check_alerts_rb", "label": "check_alerts.rb", "file_type": "code", "source_file": "scripts/check_alerts.rb", "source_location": "L1", "metadata": {"ruby_resolution_schema": 1}}], "edges": [], "raw_calls": []}
