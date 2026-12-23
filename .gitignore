@@ -12,3 +12,5 @@ data/trades.json
 data/symbols_extended.json
 data/scheduler*.log
 data/imports/
+
+CLAUDE.local.md

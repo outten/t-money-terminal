@@ -30,11 +30,20 @@
       "Bash(git status*)",
       "Bash(git log*)",
       "Bash(git diff*)",
-      "Bash(until *)"
+      "Bash(until *)",
+      "Bash(make test)",
+      "Bash(make cache-status)",
+      "Bash(bundle exec rspec*)",
+      "Bash(make *)",
+      "Bash(bundle exec *)",
+      "Bash(ruby -c *)"
     ]
   },
   "statusLine": {
     "type": "command",
     "command": "bash /Users/outten/src/t-money-terminal/scripts/statusline.sh"
+  },
+  "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"
   }
 }
